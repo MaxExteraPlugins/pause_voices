@@ -28,6 +28,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.Collections;
+import java.util.concurrent.ConcurrentHashMap;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -36,18 +38,47 @@ public class Main {
     private static final String TAG = "SendPause";
     private static volatile boolean loaded = false;
     private static volatile boolean enabled = true;
-    private static final Set<Long> pausedIds = new HashSet<Long>();
+    private static final Set<Long> pausedIds = Collections.newSetFromMap(new ConcurrentHashMap<Long, Boolean>());
     private static final List<XC_MethodHook.Unhook> hooks = new ArrayList<XC_MethodHook.Unhook>();
-    private static final Map<String, Method> zeroArgCache = new HashMap<String, Method>();
+    private static final Map<String, Method> zeroArgCache = new ConcurrentHashMap<String, Method>();
 
     private static Class<?> moClass;
+    private static volatile int cachedMaxAccounts = -1;
+    private static Method cachedDpMethod;
+    private static boolean dpMethodChecked = false;
+    private static Method cachedThemeGetColorInt;
+    private static int cachedThemeOutSendKey = Integer.MIN_VALUE;
+    private static Method cachedThemeGetColorStr;
+    private static boolean themeChecked = false;
+    private static Paint overlayFillPaint;
+    private static Paint overlayStrokePaint;
+    private static Paint overlayIconPaint;
+    private static Path overlayPath;
+    private static float overlayDensity = -1f;
+
+    private static int maxAccountCount() {
+        int c = cachedMaxAccounts;
+        if (c > 0) return c;
+        try {
+            Class<?> uc = Class.forName("org.telegram.messenger.UserConfig");
+            Field f = uc.getField("MAX_ACCOUNT_COUNT");
+            c = f.getInt(null);
+            if (c > 0) {
+                cachedMaxAccounts = c;
+                return c;
+            }
+        } catch (Throwable t) {}
+        cachedMaxAccounts = 4;
+        return 4;
+    }
 
     // ============================================================
 // lifecycle (called from Python)
 // ============================================================
 
     private static Object findMo(long id) {
-        for (int a = 0; a < 4; a++) {
+        int maxAcc = maxAccountCount();
+        for (int a = 0; a < maxAcc; a++) {
             Object smh = getSmh(a);
             if (smh == null) continue;
             try {
@@ -289,13 +320,17 @@ public class Main {
     public static void unload() {
         if (!loaded) return;
         loaded = false;
+        if (mainHandler != null) {
+            try { mainHandler.removeCallbacksAndMessages(null); } catch (Throwable t) {}
+        }
         for (XC_MethodHook.Unhook h : hooks) {
             try { h.unhook(); } catch (Throwable t) {}
         }
         hooks.clear();
-        synchronized (pausedIds) { pausedIds.clear(); }
+        pausedIds.clear();
         synchronized (deferred) { deferred.clear(); }
         synchronized (savedIds) { savedIds.clear(); }
+        synchronized (chatActivityMap) { chatActivityMap.clear(); }
         bypassCancelIds.clear();
     }
 
@@ -304,7 +339,7 @@ public class Main {
     }
 
     public static boolean isPaused(long id) {
-        synchronized (pausedIds) { return pausedIds.contains(id); }
+        return pausedIds.contains(id);
     }
 
     // ============================================================
@@ -420,14 +455,12 @@ public class Main {
                     @Override
                     public void beforeHookedMethod(MethodHookParam param) {
                         try {
-                            if (!enabled) return;
+                            if (pausedIds.isEmpty() || !enabled) return;
                             Object mo = param.args[0];
                             long id = msgId(mo);
-                            synchronized (pausedIds) {
-                                if (pausedIds.contains(id)) {
-                                    param.setResult(Boolean.FALSE);
-                                    log("retryBlock: paused id=" + id + " -> skip auto-resend");
-                                }
+                            if (id != 0 && pausedIds.contains(id)) {
+                                param.setResult(Boolean.FALSE);
+                                log("retryBlock: paused id=" + id + " -> skip auto-resend");
                             }
                         } catch (Throwable t) {}
                     }
@@ -443,22 +476,57 @@ public class Main {
     private static void hookSendBlock() {
         try {
             Class<?> cls = Class.forName("org.telegram.messenger.SendMessagesHelper");
+            Class<?> paramsClass = null;
+            try {
+                paramsClass = Class.forName("org.telegram.messenger.SendMessagesHelper$SendMessageParams");
+            } catch (Throwable ignored) {}
+            final Class<?> fParamsClass = paramsClass;
             int hooked = 0;
             for (Method m : cls.getDeclaredMethods()) {
                 if (!m.getName().equals("sendMessage")) continue;
-                if (m.getParameterTypes().length == 0) continue;
-                if (!m.getParameterTypes()[0].isAssignableFrom(moClass)) continue;
+                Class<?>[] pt = m.getParameterTypes();
+                if (pt.length == 0) continue;
+                final Class<?> p0 = pt[0];
+                final boolean isMo = moClass != null && p0.isAssignableFrom(moClass);
+                final boolean isParams = fParamsClass != null && p0 == fParamsClass;
+                final boolean isList = ArrayList.class.isAssignableFrom(p0);
+                if (!isMo && !isParams && !isList) continue;
+                final Class<?> retType = m.getReturnType();
                 XC_MethodHook.Unhook h = XposedBridge.hookMethod(m, new XC_MethodHook() {
                     @Override
                     public void beforeHookedMethod(MethodHookParam param) {
                         try {
-                            if (!enabled) return;
-                            Object mo = param.args[0];
-                            long id = msgId(mo);
-                            synchronized (pausedIds) {
-                                if (pausedIds.contains(id)) {
-                                    param.setResult(Boolean.FALSE);
-                                    log("sendBlock: paused id=" + id + " -> skip auto-send");
+                            if (pausedIds.isEmpty() || !enabled) return;
+                            Object arg0 = param.args[0];
+                            if (arg0 == null) return;
+                            if (isMo) {
+                                long id = msgId(arg0);
+                                if (id != 0 && pausedIds.contains(id)) {
+                                    param.setResult(retType == boolean.class ? Boolean.FALSE : (retType == int.class ? Integer.valueOf(0) : null));
+                                    log("sendBlock(MO): paused id=" + id + " -> skip auto-send");
+                                }
+                            } else if (isParams) {
+                                Object rmo = gf(arg0, "retryMessageObject");
+                                if (rmo != null) {
+                                    long id = msgId(rmo);
+                                    if (id != 0 && pausedIds.contains(id)) {
+                                        param.setResult(null);
+                                        log("sendBlock(Params): paused id=" + id + " -> skip auto-send");
+                                    }
+                                }
+                            } else if (isList && arg0 instanceof ArrayList) {
+                                ArrayList<?> list = (ArrayList<?>) arg0;
+                                boolean removed = false;
+                                for (int i = list.size() - 1; i >= 0; i--) {
+                                    long id = msgId(list.get(i));
+                                    if (id != 0 && pausedIds.contains(id)) {
+                                        list.remove(i);
+                                        removed = true;
+                                        log("sendBlock(List): paused id=" + id + " -> removed");
+                                    }
+                                }
+                                if (removed && list.isEmpty()) {
+                                    param.setResult(retType == int.class ? Integer.valueOf(0) : (retType == boolean.class ? Boolean.FALSE : null));
                                 }
                             }
                         } catch (Throwable t) {}
@@ -477,34 +545,40 @@ public class Main {
             Class<?> cls = Class.forName("org.telegram.messenger.SendMessagesHelper");
             int hooked = 0;
             for (Method m : cls.getDeclaredMethods()) {
-                String mn = m.getName();
-                if (!mn.equals("sendMessagesInternal") && !mn.equals("didGetUnsentMessages")) continue;
+                final String mn = m.getName();
+                if (!mn.equals("sendMessagesInternal") && !mn.equals("didGetUnsentMessages") && !mn.equals("processUnsentMessages")) continue;
                 Class<?>[] pt = m.getParameterTypes();
                 if (pt.length == 0) continue;
                 if (!ArrayList.class.isAssignableFrom(pt[0])) continue;
+                final boolean checkSecondList = mn.equals("processUnsentMessages") && pt.length > 1 && ArrayList.class.isAssignableFrom(pt[1]);
                 XC_MethodHook.Unhook h = XposedBridge.hookMethod(m, new XC_MethodHook() {
                     @Override
                     public void beforeHookedMethod(MethodHookParam param) {
                         try {
-                            if (!enabled) return;
-                            Object listObj = param.args[0];
-                            if (!(listObj instanceof ArrayList)) return;
-                            ArrayList<?> list = (ArrayList<?>) listObj;
-                            boolean removed = false;
-                            for (int i = list.size() - 1; i >= 0; i--) {
-                                Object mo = list.get(i);
-                                long id = msgId(mo);
-                                synchronized (pausedIds) {
-                                    if (pausedIds.contains(id)) {
+                            if (pausedIds.isEmpty() || !enabled) return;
+                            boolean removedAny = false;
+                            boolean allEmpty = true;
+                            int maxIdx = checkSecondList ? 2 : 1;
+                            for (int a = 0; a < maxIdx && a < param.args.length; a++) {
+                                Object listObj = param.args[a];
+                                if (!(listObj instanceof ArrayList)) continue;
+                                ArrayList<?> list = (ArrayList<?>) listObj;
+                                for (int i = list.size() - 1; i >= 0; i--) {
+                                    Object mo = list.get(i);
+                                    long id = msgId(mo);
+                                    if (id != 0 && pausedIds.contains(id)) {
                                         list.remove(i);
-                                        removed = true;
-                                        log("unsentBlock: id=" + id + " removed from list");
+                                        removedAny = true;
+                                        log("unsentBlock(" + mn + "): id=" + id + " removed from list");
                                     }
                                 }
+                                if (!list.isEmpty()) {
+                                    allEmpty = false;
+                                }
                             }
-                            if (removed && list.isEmpty()) {
+                            if (removedAny && allEmpty) {
                                 param.setResult(null);
-                                log("unsentBlock: list emptied -> skip");
+                                log("unsentBlock(" + mn + "): list emptied -> skip");
                             }
                         } catch (Throwable t) {}
                     }
@@ -791,16 +865,26 @@ public class Main {
         }
     }
 
-    private static void standardCancel(Object mo, long id, boolean save) {
+    private static void standardCancel(final Object mo, final long id, final boolean save) {
+        boolean wasPaused = pausedIds.remove(id);
+        if (wasPaused) persistPaused();
+        synchronized (deferred) { deferred.remove(id); }
+        final Runnable doCancel = new Runnable() {
+            @Override
+            public void run() {
+                finishStandardCancel(mo, id, save);
+            }
+        };
+        if ((save || savePref) && mo != null) {
+            saveToDownloads(mo, save, doCancel);
+        } else {
+            doCancel.run();
+        }
+    }
+
+    private static void finishStandardCancel(Object mo, long id, boolean save) {
         try {
             bypassCancelIds.add(id);
-            boolean wasPaused;
-            synchronized (pausedIds) { wasPaused = pausedIds.remove(id); }
-            if (wasPaused) persistPaused();
-            synchronized (deferred) { deferred.remove(id); }
-            if (save && mo != null) {
-                saveToDownloads(mo);
-            }
             int acc = mo != null ? accountOf(mo) : 0;
             Object smh = getSmh(acc);
             boolean cancelled = false;
@@ -872,22 +956,25 @@ public class Main {
 
     private static void setPause(long id) {
         // Find mo by id
-        for (int a = 0; a < 4; a++) {
+        int maxAcc = maxAccountCount();
+        for (int a = 0; a < maxAcc; a++) {
             Object smh = getSmh(a);
             if (smh == null) continue;
             try {
                 Field f = findField(smh.getClass(), "delayedMessages");
-                if (f == null) continue;
-                Object map = f.get(smh);
-                if (!(map instanceof Map)) continue;
-                for (Object e0 : ((Map<?, ?>) map).entrySet()) {
-                    Object v = ((Map.Entry<?, ?>) e0).getValue();
-                    if (!(v instanceof ArrayList)) continue;
-                    for (Object cand : (ArrayList<?>) v) {
-                        Object obj = gf(cand, "obj");
-                        if (obj != null && msgId(obj) == id) {
-                            setPause(obj, id);
-                            return;
+                if (f != null) {
+                    Object map = f.get(smh);
+                    if (map instanceof Map) {
+                        for (Object e0 : ((Map<?, ?>) map).entrySet()) {
+                            Object v = ((Map.Entry<?, ?>) e0).getValue();
+                            if (!(v instanceof ArrayList)) continue;
+                            for (Object cand : (ArrayList<?>) v) {
+                                Object obj = gf(cand, "obj");
+                                if (obj != null && msgId(obj) == id) {
+                                    setPause(obj, id);
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
@@ -903,12 +990,21 @@ public class Main {
                                 return;
                             }
                         }
+                    } else if (sm instanceof android.util.SparseArray) {
+                        android.util.SparseArray<?> sa = (android.util.SparseArray<?>) sm;
+                        for (int i = 0; i < sa.size(); i++) {
+                            Object msg = sa.valueAt(i);
+                            if (msg != null && msgId(msg) == id) {
+                                setPause(msg, id);
+                                return;
+                            }
+                        }
                     }
                 }
             } catch (Throwable t) {}
         }
         // Fallback: just add to pausedIds without postUpdate
-        synchronized (pausedIds) { pausedIds.add(id); }
+        pausedIds.add(id);
         persistPaused();
         log("setPause: id=" + id + " (no mo)");
     }
@@ -951,22 +1047,25 @@ public class Main {
 
     private static void resumeAfterDialog(long id, boolean ignoreDelay) {
         // Find mo by id
-        for (int a = 0; a < 4; a++) {
+        int maxAcc = maxAccountCount();
+        for (int a = 0; a < maxAcc; a++) {
             Object smh = getSmh(a);
             if (smh == null) continue;
             try {
                 Field f = findField(smh.getClass(), "delayedMessages");
-                if (f == null) continue;
-                Object map = f.get(smh);
-                if (!(map instanceof Map)) continue;
-                for (Object e0 : ((Map<?, ?>) map).entrySet()) {
-                    Object v = ((Map.Entry<?, ?>) e0).getValue();
-                    if (!(v instanceof ArrayList)) continue;
-                    for (Object cand : (ArrayList<?>) v) {
-                        Object obj = gf(cand, "obj");
-                        if (obj != null && msgId(obj) == id) {
-                            resumeAfterDialog(obj, id, ignoreDelay);
-                            return;
+                if (f != null) {
+                    Object map = f.get(smh);
+                    if (map instanceof Map) {
+                        for (Object e0 : ((Map<?, ?>) map).entrySet()) {
+                            Object v = ((Map.Entry<?, ?>) e0).getValue();
+                            if (!(v instanceof ArrayList)) continue;
+                            for (Object cand : (ArrayList<?>) v) {
+                                Object obj = gf(cand, "obj");
+                                if (obj != null && msgId(obj) == id) {
+                                    resumeAfterDialog(obj, id, ignoreDelay);
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
@@ -977,6 +1076,15 @@ public class Main {
                     if (sm instanceof Map) {
                         for (Object e0 : ((Map<?, ?>) sm).entrySet()) {
                             Object msg = ((Map.Entry<?, ?>) e0).getValue();
+                            if (msg != null && msgId(msg) == id) {
+                                resumeAfterDialog(msg, id, ignoreDelay);
+                                return;
+                            }
+                        }
+                    } else if (sm instanceof android.util.SparseArray) {
+                        android.util.SparseArray<?> sa = (android.util.SparseArray<?>) sm;
+                        for (int i = 0; i < sa.size(); i++) {
+                            Object msg = sa.valueAt(i);
                             if (msg != null && msgId(msg) == id) {
                                 resumeAfterDialog(msg, id, ignoreDelay);
                                 return;
@@ -1026,6 +1134,15 @@ public class Main {
                     for (Object e0 : ((Map<?, ?>) map).entrySet()) {
                         Map.Entry<?, ?> e = (Map.Entry<?, ?>) e0;
                         Object v = e.getValue();
+                        if (v != null && msgId(v) == id) { sendingMsg = v; break; }
+                    }
+                }
+            } else if (map instanceof android.util.SparseArray) {
+                android.util.SparseArray<?> sa = (android.util.SparseArray<?>) map;
+                sendingMsg = sa.get((int) id);
+                if (sendingMsg == null) {
+                    for (int i = 0; i < sa.size(); i++) {
+                        Object v = sa.valueAt(i);
                         if (v != null && msgId(v) == id) { sendingMsg = v; break; }
                     }
                 }
@@ -1083,15 +1200,12 @@ public class Main {
                         @Override
                         public void beforeHookedMethod(MethodHookParam param) {
                             try {
-                                if (!enabled) return;
+                                if (pausedIds.isEmpty() || !enabled) return;
                                 Object cell = param.thisObject;
                                 Object mo = getMessageObject(cell);
                                 if (mo == null) return;
                                 long id = msgId(mo);
-                                boolean wasPaused;
-                                synchronized (pausedIds) {
-                                    wasPaused = pausedIds.remove(id);
-                                }
+                                boolean wasPaused = pausedIds.remove(id);
                                 if (wasPaused) {
                                     persistPaused();
                                     log("tap resume id=" + id);
@@ -1116,18 +1230,14 @@ public class Main {
                     @Override
                     public void beforeHookedMethod(MethodHookParam param) {
                         try {
-                            if (!enabled) return;
+                            if (pausedIds.isEmpty() || !enabled) return;
                             android.view.MotionEvent ev = (android.view.MotionEvent) param.args[0];
                             if (ev == null || ev.getAction() != android.view.MotionEvent.ACTION_UP) return;
                             Object cell = param.thisObject;
                             Object mo = getMessageObject(cell);
                             if (mo == null) return;
                             long id = msgId(mo);
-                            boolean paused;
-                            synchronized (pausedIds) {
-                                paused = pausedIds.contains(id);
-                            }
-                            if (!paused) return;
+                            if (!pausedIds.contains(id)) return;
 
                             Object rp = call0(cell, "getRadialProgress");
                             if (rp != null) {
@@ -1138,9 +1248,7 @@ public class Main {
                                     float y = ev.getY();
                                     float pad = dp(14f);
                                     if (x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad) {
-                                        synchronized (pausedIds) {
-                                            pausedIds.remove(id);
-                                        }
+                                        pausedIds.remove(id);
                                         persistPaused();
                                         log("onTouchEvent button hit -> resume id=" + id);
                                         boolean firedFromQueue = requeueDeferredIfQueued(id);
@@ -1173,13 +1281,12 @@ public class Main {
                 @Override
                 public void afterHookedMethod(MethodHookParam param) {
                     try {
+                        if (pausedIds.isEmpty()) return;
                         Object cell = param.thisObject;
                         Object mo = getMessageObject(cell);
                         if (mo == null) return;
                         long id = msgId(mo);
-                        boolean paused;
-                        synchronized (pausedIds) { paused = pausedIds.contains(id); }
-                        if (!paused) return;
+                        if (!pausedIds.contains(id)) return;
                         drawOverlay(cell, (Canvas) param.args[0]);
                     } catch (Throwable t) {}
                 }
@@ -1205,25 +1312,23 @@ public class Main {
                         @Override
                         public void beforeHookedMethod(MethodHookParam param) {
                             try {
-                                if (!enabled) return;
+                                if (pausedIds.isEmpty() || !enabled) return;
                                 Object l = param.args[0];
                                 if (!(l instanceof ArrayList)) return;
                                 ArrayList<?> ids = (ArrayList<?>) l;
                                 boolean hasLocal = false;
-                                long paused = -1;
+                                long paused = 0;
                                 StringBuilder sb = null;
-                                synchronized (pausedIds) {
-                                    for (Object o : ids) {
-                                        if (!(o instanceof Number)) continue;
-                                        long v = ((Number) o).longValue();
-                                        if (v < 0) hasLocal = true;
-                                        if (pausedIds.contains(v)) paused = v;
-                                        if (sb == null) sb = new StringBuilder("[").append(v);
-                                        else sb.append(",").append(v);
-                                    }
+                                for (Object o : ids) {
+                                    if (!(o instanceof Number)) continue;
+                                    long v = ((Number) o).longValue();
+                                    if (v < 0) hasLocal = true;
+                                    if (v != 0 && pausedIds.contains(v)) paused = v;
+                                    if (sb == null) sb = new StringBuilder("[").append(v);
+                                    else sb.append(",").append(v);
                                 }
                                 String idsStr = sb == null ? "?" : (sb.append("]").toString());
-                                if (paused >= 0) {
+                                if (paused != 0) {
                                     param.setResult(null);
                                     log("del: VETO deleteMessages ids=" + idsStr + " (paused " + paused + ") caller=" + param.method.getName());
                                 } else if (hasLocal) {
@@ -1271,7 +1376,7 @@ public class Main {
                         @Override
                         public void beforeHookedMethod(MethodHookParam param) {
                             try {
-                                if (!enabled) return;
+                                if (pausedIds.isEmpty() || !enabled) return;
                                 int id = ((Number) param.args[0]).intValue();
                                 String name = null;
                                 for (Map.Entry<String, Integer> e : ncIds.entrySet()) {
@@ -1334,7 +1439,8 @@ public class Main {
                                 if (location == null) return;
                                 long id = 0;
                                 int acc = -1;
-                                for (int a = 0; a < 4 && id == 0; a++) {
+                                int maxAcc = maxAccountCount();
+                                for (int a = 0; a < maxAcc && id == 0; a++) {
                                     Object smh = getSmh(a);
                                     if (smh == null) continue;
                                     Field f = findField(smh.getClass(), "delayedMessages");
@@ -1491,23 +1597,39 @@ public class Main {
         return null;
     }
 
-    private static void saveToDownloads(Object mo) {
-        if (!savePref) return;
+    private static void saveToDownloads(Object mo, boolean forceSave, final Runnable onComplete) {
+        if (!forceSave && !savePref) {
+            if (onComplete != null) onComplete.run();
+            return;
+        }
         long id = msgId(mo);
         synchronized (savedIds) {
             if (savedIds.contains(id)) {
                 log("save: skip (already saved) id=" + id);
+                if (onComplete != null) onComplete.run();
                 return;
             }
             savedIds.add(id);
         }
         Object owner = gf(mo, "messageOwner");
         Object pathObj = owner == null ? null : gf(owner, "attachPath");
-        if (!(pathObj instanceof String)) { log("save: no attachPath id=" + id); return; }
+        if (!(pathObj instanceof String)) {
+            log("save: no attachPath id=" + id);
+            if (onComplete != null) onComplete.run();
+            return;
+        }
         final String path = (String) pathObj;
-        if (path.isEmpty()) { log("save: empty attachPath id=" + id); return; }
+        if (path.isEmpty()) {
+            log("save: empty attachPath id=" + id);
+            if (onComplete != null) onComplete.run();
+            return;
+        }
         final File src = new File(path);
-        if (!src.isFile()) { log("save: file missing " + path); return; }
+        if (!src.isFile()) {
+            log("save: file missing " + path);
+            if (onComplete != null) onComplete.run();
+            return;
+        }
         // Determine proper extension
         boolean isVoice = boolOf(mo, "isVoice");
         boolean isRound = boolOf(mo, "isRoundVideo");
@@ -1548,6 +1670,11 @@ public class Main {
                     }
                 } catch (Throwable t) {
                     log("save: err " + t);
+                } finally {
+                    if (onComplete != null) {
+                        if (mainHandler == null) mainHandler = new Handler(Looper.getMainLooper());
+                        mainHandler.post(onComplete);
+                    }
                 }
             }
         }, "SendPause-save");
@@ -1867,33 +1994,72 @@ public class Main {
     // ============================================================
 
     private static int themeColor(int fallback) {
+        if (!themeChecked) {
+            themeChecked = true;
+            try {
+                Class<?> theme = Class.forName("org.telegram.ui.ActionBar.Theme");
+                Field f = findField(theme, "key_chat_outSendButton");
+                if (f != null) {
+                    cachedThemeOutSendKey = f.getInt(null);
+                    cachedThemeGetColorInt = theme.getMethod("getColor", int.class);
+                }
+            } catch (Throwable t) {}
+            if (cachedThemeGetColorInt == null) {
+                try {
+                    Class<?> theme = Class.forName("org.telegram.ui.ActionBar.Theme");
+                    cachedThemeGetColorStr = theme.getMethod("getColor", String.class);
+                } catch (Throwable t) {}
+            }
+        }
         try {
-            Class<?> theme = Class.forName("org.telegram.ui.ActionBar.Theme");
-            Field f = findField(theme, "key_chat_outSendButton");
-            if (f != null) {
-                int key = f.getInt(null);
-                Method m = theme.getMethod("getColor", int.class);
-                Object r = m.invoke(null, Integer.valueOf(key));
+            if (cachedThemeGetColorInt != null && cachedThemeOutSendKey != Integer.MIN_VALUE) {
+                Object r = cachedThemeGetColorInt.invoke(null, Integer.valueOf(cachedThemeOutSendKey));
                 if (r instanceof Integer) return ((Integer) r).intValue();
             }
-        } catch (Throwable t) {}
-        try {
-            Class<?> theme = Class.forName("org.telegram.ui.ActionBar.Theme");
-            Method m = theme.getMethod("getColor", String.class);
-            Object r = m.invoke(null, "chat_outSendButton");
-            if (r instanceof Integer) return ((Integer) r).intValue();
+            if (cachedThemeGetColorStr != null) {
+                Object r = cachedThemeGetColorStr.invoke(null, "chat_outSendButton");
+                if (r instanceof Integer) return ((Integer) r).intValue();
+            }
         } catch (Throwable t) {}
         return fallback;
     }
 
     private static float dp(float v) {
+        if (!dpMethodChecked) {
+            dpMethodChecked = true;
+            try {
+                Class<?> au = Class.forName("org.telegram.messenger.AndroidUtilities");
+                cachedDpMethod = au.getMethod("dp", float.class);
+            } catch (Throwable t) {}
+        }
         try {
-            Class<?> au = Class.forName("org.telegram.messenger.AndroidUtilities");
-            Method m = au.getMethod("dp", float.class);
-            Object r = m.invoke(null, v);
-            if (r instanceof Number) return ((Number) r).floatValue();
+            if (cachedDpMethod != null) {
+                Object r = cachedDpMethod.invoke(null, v);
+                if (r instanceof Number) return ((Number) r).floatValue();
+            }
         } catch (Throwable t) {}
         return v * 2f;
+    }
+
+    private static void ensureOverlayPaints() {
+        float d1 = dp(1f);
+        if (overlayFillPaint == null || overlayDensity != d1) {
+            overlayDensity = d1;
+            overlayFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            overlayFillPaint.setStyle(Paint.Style.FILL);
+
+            overlayStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            overlayStrokePaint.setStyle(Paint.Style.STROKE);
+            overlayStrokePaint.setStrokeWidth(dp(1.5f));
+            overlayStrokePaint.setColor(0x40FFFFFF);
+
+            overlayIconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            overlayIconPaint.setStyle(Paint.Style.FILL);
+            overlayIconPaint.setColor(0xFFFFFFFF);
+            overlayIconPaint.setPathEffect(new android.graphics.CornerPathEffect(dp(2.2f)));
+
+            overlayPath = new Path();
+        }
     }
 
     private static void drawOverlay(Object cell, Canvas canvas) {
@@ -1904,6 +2070,7 @@ public class Main {
         if (!(rect instanceof RectF)) return;
         RectF r = (RectF) rect;
         if (r.width() <= 0f || r.height() <= 0f) return;
+        ensureOverlayPaints();
         float cx = r.centerX();
         float cy = r.centerY();
         float inset = dp(1.5f);
@@ -1914,24 +2081,13 @@ public class Main {
         int accent = themeColor(0xFF3E9BE0);
         int fillColor = 0xFF000000 | (accent & 0x00FFFFFF);
 
-        Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        fill.setStyle(Paint.Style.FILL);
-        fill.setColor(fillColor);
-        canvas.drawCircle(cx, cy, rad, fill);
+        overlayFillPaint.setColor(fillColor);
+        canvas.drawCircle(cx, cy, rad, overlayFillPaint);
 
         // Thin stroke matching Telegram's radial progress border
-        Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-        stroke.setStyle(Paint.Style.STROKE);
-        stroke.setStrokeWidth(dp(1.5f));
-        stroke.setColor(0x40FFFFFF);
-        canvas.drawCircle(cx, cy, rad - stroke.getStrokeWidth() / 2f, stroke);
+        canvas.drawCircle(cx, cy, rad - overlayStrokePaint.getStrokeWidth() / 2f, overlayStrokePaint);
 
         // Clean, rounded, optically-centered play triangle
-        Paint iconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        iconPaint.setStyle(Paint.Style.FILL);
-        iconPaint.setColor(0xFFFFFFFF);
-        iconPaint.setPathEffect(new android.graphics.CornerPathEffect(dp(2.2f)));
-
         float side = rad * 0.92f;
         float h = (float) (side * Math.sqrt(3.0) / 2.0);
         // Optical center: centroid of equilateral triangle is at 1/3 height
@@ -1940,12 +2096,12 @@ public class Main {
         float top = cy - side / 2.0f;
         float bottom = cy + side / 2.0f;
 
-        Path path = new Path();
-        path.moveTo(left, top);
-        path.lineTo(right, cy);
-        path.lineTo(left, bottom);
-        path.close();
-        canvas.drawPath(path, iconPaint);
+        overlayPath.rewind();
+        overlayPath.moveTo(left, top);
+        overlayPath.lineTo(right, cy);
+        overlayPath.lineTo(left, bottom);
+        overlayPath.close();
+        canvas.drawPath(overlayPath, overlayIconPaint);
     }
 
     private static void invalidateCell(Object cell) {
@@ -1960,10 +2116,13 @@ public class Main {
     // ============================================================
 
     private static long msgId(Object mo) {
+        if (mo == null) return 0L;
         try {
             Object r = call0(mo, "getId");
-            if (r == null) return 0L;
-            return ((Number) r).longValue();
+            if (r instanceof Number) return ((Number) r).longValue();
+            Object fId = gf(mo, "id");
+            if (fId instanceof Number) return ((Number) fId).longValue();
+            return 0L;
         } catch (Throwable t) {
             return 0L;
         }
