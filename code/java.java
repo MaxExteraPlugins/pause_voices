@@ -1,18 +1,38 @@
 package com.exteraplugins.send_pause;
 
+import android.app.Dialog;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.text.TextUtils;
 import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.view.animation.DecelerateInterpolator;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -55,6 +75,11 @@ public class Main {
     private static Paint overlayIconPaint;
     private static Path overlayPath;
     private static float overlayDensity = -1f;
+    private static Method cachedIsDarkMethod;
+    private static boolean isDarkMethodChecked = false;
+    private static M3Palette cachedOverlayPalette;
+    private static boolean cachedOverlayDark = false;
+    private static long cachedOverlayTs = 0L;
 
     private static int maxAccountCount() {
         int c = cachedMaxAccounts;
@@ -238,62 +263,560 @@ public class Main {
         void onDismissedWithoutChoice();
     }
 
+    // ============================================================
+    // Material Design 3 (M3 / Material You) Semantic Color Tokens
+    // Supports Android 12+ Dynamic Color with tonal M3 fallback
+    // ============================================================
+
+    private static boolean isDarkTheme(Context ctx) {
+        if (!isDarkMethodChecked) {
+            isDarkMethodChecked = true;
+            try {
+                Class<?> theme = Class.forName("org.telegram.ui.ActionBar.Theme");
+                cachedIsDarkMethod = theme.getMethod("isCurrentThemeDark");
+            } catch (Throwable ignored) {}
+        }
+        try {
+            if (cachedIsDarkMethod != null) {
+                Object r = cachedIsDarkMethod.invoke(null);
+                if (r instanceof Boolean) return ((Boolean) r).booleanValue();
+            }
+        } catch (Throwable ignored) {}
+        if (ctx != null) {
+            try {
+                int mask = ctx.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+                return mask == Configuration.UI_MODE_NIGHT_YES;
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    public static class M3Palette {
+        public final boolean dark;
+        public final int surface;
+        public final int surfaceContainerLow;
+        public final int surfaceContainer;
+        public final int surfaceContainerHigh;
+        public final int surfaceContainerHighest;
+
+        public final int primary;
+        public final int onPrimary;
+        public final int primaryContainer;
+        public final int onPrimaryContainer;
+
+        public final int secondaryContainer;
+        public final int onSecondaryContainer;
+
+        public final int error;
+        public final int onError;
+        public final int errorContainer;
+        public final int onErrorContainer;
+
+        public final int onSurface;
+        public final int onSurfaceVariant;
+        public final int outline;
+        public final int outlineVariant;
+
+        private static int getSysColor(Context ctx, String name, int fallback) {
+            if (ctx != null && Build.VERSION.SDK_INT >= 31) {
+                try {
+                    int id = ctx.getResources().getIdentifier(name, "color", "android");
+                    if (id != 0) {
+                        return ctx.getColor(id);
+                    }
+                } catch (Throwable ignored) {}
+            }
+            return fallback;
+        }
+
+        private static int blend(int color1, int color2, float ratio) {
+            float inv = 1.0f - ratio;
+            int r = (int) (Color.red(color1) * inv + Color.red(color2) * ratio);
+            int g = (int) (Color.green(color1) * inv + Color.green(color2) * ratio);
+            int b = (int) (Color.blue(color1) * inv + Color.blue(color2) * ratio);
+            return Color.rgb(Math.min(255, Math.max(0, r)), Math.min(255, Math.max(0, g)), Math.min(255, Math.max(0, b)));
+        }
+
+        public static M3Palette resolve(Context ctx) {
+            return new M3Palette(ctx, isDarkTheme(ctx));
+        }
+
+        private M3Palette(Context ctx, boolean isDark) {
+            this.dark = isDark;
+            if (isDark) {
+                int n900 = getSysColor(ctx, "system_neutral1_900", 0xFF191C20);
+                int n800 = getSysColor(ctx, "system_neutral1_800", 0xFF2E3135);
+                int n1000 = getSysColor(ctx, "system_neutral1_1000", 0xFF0C0E12);
+                int n100 = getSysColor(ctx, "system_neutral1_100", 0xFFE2E2E9);
+                int nv200 = getSysColor(ctx, "system_neutral2_200", 0xFFC4C6D0);
+                int nv400 = getSysColor(ctx, "system_neutral2_400", 0xFF8E9099);
+                int nv700 = getSysColor(ctx, "system_neutral2_700", 0xFF44474F);
+
+                this.surface = blend(n900, n1000, 0.55f);
+                this.surfaceContainerLow = blend(n900, n1000, 0.25f);
+                this.surfaceContainer = n900;
+                this.surfaceContainerHigh = blend(n900, n800, 0.45f);
+                this.surfaceContainerHighest = blend(n900, n800, 0.85f);
+
+                this.primary = getSysColor(ctx, "system_accent1_200", 0xFFB0C6FF);
+                this.onPrimary = getSysColor(ctx, "system_accent1_800", 0xFF002D6E);
+                this.primaryContainer = getSysColor(ctx, "system_accent1_700", 0xFF28437F);
+                this.onPrimaryContainer = getSysColor(ctx, "system_accent1_100", 0xFFD9E2FF);
+
+                this.secondaryContainer = getSysColor(ctx, "system_accent2_700", 0xFF3E4759);
+                this.onSecondaryContainer = getSysColor(ctx, "system_accent2_100", 0xFFDAE2F9);
+
+                this.error = 0xFFFFB4AB;
+                this.onError = 0xFF690005;
+                this.errorContainer = 0xFF5C1E22;
+                this.onErrorContainer = 0xFFFFDAD6;
+
+                this.onSurface = n100;
+                this.onSurfaceVariant = nv200;
+                this.outline = nv400;
+                this.outlineVariant = nv700;
+            } else {
+                int n10 = getSysColor(ctx, "system_neutral1_10", 0xFFFBFBFF);
+                int n50 = getSysColor(ctx, "system_neutral1_50", 0xFFF0F1F8);
+                int n100 = getSysColor(ctx, "system_neutral1_100", 0xFFE3E5EE);
+                int n900 = getSysColor(ctx, "system_neutral1_900", 0xFF1A1B20);
+                int nv700 = getSysColor(ctx, "system_neutral2_700", 0xFF45464F);
+                int nv500 = getSysColor(ctx, "system_neutral2_500", 0xFF757780);
+                int nv200 = getSysColor(ctx, "system_neutral2_200", 0xFFC5C6D0);
+
+                this.surface = blend(n10, n50, 0.25f);
+                this.surfaceContainerLow = blend(n10, n50, 0.55f);
+                this.surfaceContainer = n50;
+                this.surfaceContainerHigh = blend(n50, n100, 0.50f);
+                this.surfaceContainerHighest = n100;
+
+                this.primary = getSysColor(ctx, "system_accent1_600", 0xFF3E5AA9);
+                this.onPrimary = 0xFFFDFDFF;
+                this.primaryContainer = getSysColor(ctx, "system_accent1_100", 0xFFD9E2FF);
+                this.onPrimaryContainer = getSysColor(ctx, "system_accent1_900", 0xFF001945);
+
+                this.secondaryContainer = getSysColor(ctx, "system_accent2_100", 0xFFDAE2F9);
+                this.onSecondaryContainer = getSysColor(ctx, "system_accent2_900", 0xFF131C2B);
+
+                this.error = 0xFFBA1A1A;
+                this.onError = 0xFFFDFDFF;
+                this.errorContainer = 0xFFFFDAD6;
+                this.onErrorContainer = 0xFF410002;
+
+                this.onSurface = n900;
+                this.onSurfaceVariant = nv700;
+                this.outline = nv500;
+                this.outlineVariant = nv200;
+            }
+        }
+    }
+
+    private static int dpInt(float v) {
+        return Math.round(dp(v));
+    }
+
+    public static Drawable createM3Ripple(int bgColor, int rippleColor, float topRadiusDp, float bottomRadiusDp, int strokeColor) {
+        float tR = dp(topRadiusDp);
+        float bR = dp(bottomRadiusDp);
+        float[] radii = new float[] { tR, tR, tR, tR, bR, bR, bR, bR };
+
+        GradientDrawable content = new GradientDrawable();
+        content.setColor(bgColor);
+        content.setCornerRadii(radii);
+        if (strokeColor != 0) {
+            content.setStroke(Math.max(1, dpInt(1f)), strokeColor);
+        }
+
+        GradientDrawable mask = new GradientDrawable();
+        mask.setColor(0xFFFFFFFF);
+        mask.setCornerRadii(radii);
+
+        return new RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask);
+    }
+
+    public static GradientDrawable createM3Shape(int bgColor, float topRadiusDp, float bottomRadiusDp, int strokeColor) {
+        float tR = dp(topRadiusDp);
+        float bR = dp(bottomRadiusDp);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(bgColor);
+        gd.setCornerRadii(new float[] { tR, tR, tR, tR, bR, bR, bR, bR });
+        if (strokeColor != 0) {
+            gd.setStroke(Math.max(1, dpInt(1f)), strokeColor);
+        }
+        return gd;
+    }
+
+    private static final int ICON_PAUSE = 1;
+    private static final int ICON_PLAY = 2;
+    private static final int ICON_SEND = 3;
+    private static final int ICON_SAVE = 4;
+    private static final int ICON_CANCEL = 5;
+    private static final int ICON_WAVEFORM = 6;
+    private static final int ICON_ROUND_VIDEO = 7;
+
+    private static class M3IconView extends View {
+        private final int iconType;
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final RectF rect = new RectF();
+
+        M3IconView(Context context, int iconType, int color) {
+            super(context);
+            this.iconType = iconType;
+            fillPaint.setStyle(Paint.Style.FILL);
+            fillPaint.setColor(color);
+            strokePaint.setStyle(Paint.Style.STROKE);
+            strokePaint.setColor(color);
+            strokePaint.setStrokeCap(Paint.Cap.ROUND);
+            strokePaint.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0f || h <= 0f) return;
+            float s = Math.min(w, h);
+            float cx = w * 0.5f;
+            float cy = h * 0.5f;
+
+            if (iconType == ICON_PAUSE) {
+                float barW = s * 0.20f;
+                float barH = s * 0.64f;
+                float gap = s * 0.14f;
+                float r = barW * 0.45f;
+                rect.set(cx - gap * 0.5f - barW, cy - barH * 0.5f, cx - gap * 0.5f, cy + barH * 0.5f);
+                canvas.drawRoundRect(rect, r, r, fillPaint);
+                rect.set(cx + gap * 0.5f, cy - barH * 0.5f, cx + gap * 0.5f + barW, cy + barH * 0.5f);
+                canvas.drawRoundRect(rect, r, r, fillPaint);
+            } else if (iconType == ICON_PLAY) {
+                float side = s * 0.64f;
+                float triH = (float) (side * Math.sqrt(3.0) / 2.0);
+                float left = cx - triH / 3.0f + s * 0.03f;
+                float right = left + triH;
+                path.rewind();
+                path.moveTo(left, cy - side * 0.5f);
+                path.lineTo(right, cy);
+                path.lineTo(left, cy + side * 0.5f);
+                path.close();
+                fillPaint.setPathEffect(new android.graphics.CornerPathEffect(s * 0.09f));
+                canvas.drawPath(path, fillPaint);
+                fillPaint.setPathEffect(null);
+            } else if (iconType == ICON_SEND) {
+                float pad = s * 0.16f;
+                path.rewind();
+                path.moveTo(pad, pad + s * 0.04f);
+                path.lineTo(w - pad, cy);
+                path.lineTo(pad, h - pad - s * 0.04f);
+                path.lineTo(pad + s * 0.16f, cy);
+                path.close();
+                fillPaint.setPathEffect(new android.graphics.CornerPathEffect(s * 0.07f));
+                canvas.drawPath(path, fillPaint);
+                fillPaint.setPathEffect(null);
+            } else if (iconType == ICON_SAVE) {
+                strokePaint.setStrokeWidth(Math.max(dp(1.8f), s * 0.105f));
+                float top = cy - s * 0.30f;
+                float midY = cy + s * 0.14f;
+                float arrowW = s * 0.20f;
+                canvas.drawLine(cx, top, cx, midY, strokePaint);
+                path.rewind();
+                path.moveTo(cx - arrowW, midY - arrowW * 0.85f);
+                path.lineTo(cx, midY);
+                path.lineTo(cx + arrowW, midY - arrowW * 0.85f);
+                canvas.drawPath(path, strokePaint);
+                float trayY = cy + s * 0.31f;
+                canvas.drawLine(cx - s * 0.27f, trayY, cx + s * 0.27f, trayY, strokePaint);
+            } else if (iconType == ICON_CANCEL) {
+                strokePaint.setStrokeWidth(Math.max(dp(1.9f), s * 0.11f));
+                float d = s * 0.24f;
+                canvas.drawLine(cx - d, cy - d, cx + d, cy + d, strokePaint);
+                canvas.drawLine(cx + d, cy - d, cx - d, cy + d, strokePaint);
+            } else if (iconType == ICON_ROUND_VIDEO) {
+                strokePaint.setStrokeWidth(Math.max(dp(1.8f), s * 0.095f));
+                canvas.drawCircle(cx, cy, s * 0.36f, strokePaint);
+                float side = s * 0.32f;
+                float triH = (float) (side * Math.sqrt(3.0) / 2.0);
+                float left = cx - triH / 3.0f + s * 0.02f;
+                path.rewind();
+                path.moveTo(left, cy - side * 0.5f);
+                path.lineTo(left + triH, cy);
+                path.lineTo(left, cy + side * 0.5f);
+                path.close();
+                fillPaint.setPathEffect(new android.graphics.CornerPathEffect(s * 0.05f));
+                canvas.drawPath(path, fillPaint);
+                fillPaint.setPathEffect(null);
+            } else {
+                // ICON_WAVEFORM (voice message / audio bars)
+                float[] heights = new float[]{0.30f, 0.62f, 0.44f, 0.72f, 0.34f};
+                float barW = s * 0.10f;
+                float step = s * 0.165f;
+                float startX = cx - step * 2.0f;
+                float r = barW * 0.5f;
+                for (int i = 0; i < heights.length; i++) {
+                    float bh = s * heights[i];
+                    float bx = startX + i * step;
+                    rect.set(bx - barW * 0.5f, cy - bh * 0.5f, bx + barW * 0.5f, cy + bh * 0.5f);
+                    canvas.drawRoundRect(rect, r, r, fillPaint);
+                }
+            }
+        }
+    }
+
     private static void showCustomActionDialog(final android.app.Activity activity,
                                                  final String title,
                                                  final String[] items,
                                                  final ActionDialogCallback callback) {
         try {
             final boolean[] choiceMade = {false};
-            Class<?> builderCls = Class.forName("org.telegram.ui.ActionBar.AlertDialog$Builder");
-            Constructor<?> ctor = builderCls.getConstructor(android.content.Context.class);
-            final Object builder = ctor.newInstance(activity);
+            final M3Palette pal = M3Palette.resolve(activity);
+            final boolean isPausedState = title != null && title.contains("(на паузе)");
+            final String cleanTitle = isPausedState
+                    ? title.replace(" (на паузе)", "").trim()
+                    : (title != null ? title : "Сообщение");
 
-            Method mSetTitle = builderCls.getMethod("setTitle", CharSequence.class);
-            mSetTitle.invoke(builder, title);
+            final Dialog dialog = new Dialog(activity);
+            dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+            dialog.setCancelable(true);
+            dialog.setCanceledOnTouchOutside(true);
 
-            Method mSetSubtitle = findMethod(builderCls, "setSubtitle", new Class<?>[]{CharSequence.class});
-            if (mSetSubtitle != null) {
-                mSetSubtitle.invoke(builder, "Выберите действие:");
+            final LinearLayout card = new LinearLayout(activity);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setBackground(createM3Shape(pal.surfaceContainerHigh, 28f, 28f, 0));
+            card.setPadding(dpInt(22f), dpInt(22f), dpInt(22f), dpInt(20f));
+            if (Build.VERSION.SDK_INT >= 21) {
+                card.setElevation(0f);
+                card.setStateListAnimator(null);
             }
 
-            CharSequence[] charItems = new CharSequence[items.length];
-            for (int i = 0; i < items.length; i++) {
-                charItems[i] = items[i];
+            // Header row: tonal icon badge + title & status
+            LinearLayout headerRow = new LinearLayout(activity);
+            headerRow.setOrientation(LinearLayout.HORIZONTAL);
+            headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
+            int headerIconType;
+            if (isPausedState) {
+                headerIconType = ICON_PAUSE;
+            } else if (cleanTitle.contains("Видео")) {
+                headerIconType = ICON_ROUND_VIDEO;
+            } else {
+                headerIconType = ICON_WAVEFORM;
             }
 
-            android.content.DialogInterface.OnClickListener clickListener = new android.content.DialogInterface.OnClickListener() {
-                @Override
-                public void onClick(android.content.DialogInterface dialog, int which) {
-                    if (which >= 0 && which < items.length) {
-                        choiceMade[0] = true;
-                        try {
-                            Method mDismiss = dialog.getClass().getMethod("dismiss");
-                            mDismiss.invoke(dialog);
-                        } catch (Throwable t) {}
-                        try { callback.onChoice(items[which]); } catch (Throwable t) { log("onChoice: " + t); }
+            LinearLayout badge = new LinearLayout(activity);
+            badge.setGravity(Gravity.CENTER);
+            badge.setBackground(createM3Shape(pal.primaryContainer, 999f, 999f, 0));
+            M3IconView headerIcon = new M3IconView(activity, headerIconType, pal.onPrimaryContainer);
+            badge.addView(headerIcon, new LinearLayout.LayoutParams(dpInt(22f), dpInt(22f)));
+            LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(dpInt(44f), dpInt(44f));
+            badgeLp.rightMargin = dpInt(14f);
+            headerRow.addView(badge, badgeLp);
+
+            LinearLayout titleCol = new LinearLayout(activity);
+            titleCol.setOrientation(LinearLayout.VERTICAL);
+
+            TextView titleTv = new TextView(activity);
+            titleTv.setText(cleanTitle);
+            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18f);
+            titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+            titleTv.setTextColor(pal.onSurface);
+            titleTv.setMaxLines(2);
+            titleTv.setEllipsize(TextUtils.TruncateAt.END);
+            titleCol.addView(titleTv);
+
+            if (isPausedState) {
+                TextView statusPill = new TextView(activity);
+                statusPill.setText("Отправка на паузе");
+                statusPill.setAllCaps(false);
+                statusPill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
+                statusPill.setTypeface(Typeface.DEFAULT_BOLD);
+                statusPill.setTextColor(pal.onPrimaryContainer);
+                statusPill.setBackground(createM3Shape(pal.primaryContainer, 999f, 999f, 0));
+                statusPill.setPadding(dpInt(10f), dpInt(3f), dpInt(10f), dpInt(3f));
+                LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                pillLp.topMargin = dpInt(5f);
+                titleCol.addView(statusPill, pillLp);
+            } else {
+                TextView subTv = new TextView(activity);
+                subTv.setText("Выберите действие");
+                subTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f);
+                subTv.setTextColor(pal.onSurfaceVariant);
+                LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                subLp.topMargin = dpInt(2f);
+                titleCol.addView(subTv, subLp);
+            }
+
+            headerRow.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
+            LinearLayout.LayoutParams headerLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            headerLp.bottomMargin = dpInt(18f);
+            card.addView(headerRow, headerLp);
+
+            // Order actions in M3 priority hierarchy while preserving exact choice strings
+            final List<String> orderedItems = new ArrayList<String>();
+            final String[] priorityOrder = new String[]{"Пауза", "Продолжить", "Отправить", "Сохранить", "Отменить"};
+            for (String p : priorityOrder) {
+                for (String it : items) {
+                    if (p.equals(it) && !orderedItems.contains(it)) {
+                        orderedItems.add(it);
                     }
                 }
-            };
+            }
+            for (String it : items) {
+                if (it != null && !orderedItems.contains(it)) {
+                    orderedItems.add(it);
+                }
+            }
 
-            Method mSetItems = builderCls.getMethod("setItems", CharSequence[].class, android.content.DialogInterface.OnClickListener.class);
-            mSetItems.invoke(builder, charItems, clickListener);
+            for (int i = 0; i < orderedItems.size(); i++) {
+                final String choice = orderedItems.get(i);
+                final int bgColor;
+                final int fgColor;
+                final int subColor;
+                final int iconType;
+                final String subtitle;
+                final boolean isDestructive = "Отменить".equals(choice);
 
-            android.content.DialogInterface.OnDismissListener dismissListener = new android.content.DialogInterface.OnDismissListener() {
+                if ("Пауза".equals(choice)) {
+                    bgColor = pal.primary;
+                    fgColor = pal.onPrimary;
+                    subColor = (pal.onPrimary & 0x00FFFFFF) | 0xCC000000;
+                    iconType = ICON_PAUSE;
+                    subtitle = "Приостановить отправку";
+                } else if ("Продолжить".equals(choice)) {
+                    bgColor = pal.primary;
+                    fgColor = pal.onPrimary;
+                    subColor = (pal.onPrimary & 0x00FFFFFF) | 0xCC000000;
+                    iconType = ICON_PLAY;
+                    subtitle = "Возобновить отправку";
+                } else if ("Отправить".equals(choice)) {
+                    bgColor = pal.primaryContainer;
+                    fgColor = pal.onPrimaryContainer;
+                    subColor = (pal.onPrimaryContainer & 0x00FFFFFF) | 0xB8000000;
+                    iconType = ICON_SEND;
+                    subtitle = "Отправить сейчас";
+                } else if ("Сохранить".equals(choice)) {
+                    bgColor = pal.secondaryContainer;
+                    fgColor = pal.onSecondaryContainer;
+                    subColor = (pal.onSecondaryContainer & 0x00FFFFFF) | 0xB8000000;
+                    iconType = ICON_SAVE;
+                    subtitle = "Копировать в Загрузки и отменить";
+                } else if (isDestructive) {
+                    bgColor = pal.errorContainer;
+                    fgColor = pal.onErrorContainer;
+                    subColor = (pal.onErrorContainer & 0x00FFFFFF) | 0xB8000000;
+                    iconType = ICON_CANCEL;
+                    subtitle = "Удалить сообщение";
+                } else {
+                    bgColor = pal.surfaceContainerHighest;
+                    fgColor = pal.onSurface;
+                    subColor = pal.onSurfaceVariant;
+                    iconType = ICON_WAVEFORM;
+                    subtitle = null;
+                }
+
+                int rippleColor = (fgColor & 0x00FFFFFF) | 0x26000000;
+
+                LinearLayout pillBtn = new LinearLayout(activity);
+                pillBtn.setOrientation(LinearLayout.HORIZONTAL);
+                pillBtn.setGravity(Gravity.CENTER_VERTICAL);
+                pillBtn.setMinimumHeight(dpInt(54f));
+                pillBtn.setPadding(dpInt(18f), dpInt(10f), dpInt(18f), dpInt(10f));
+                pillBtn.setBackground(createM3Ripple(bgColor, rippleColor, 999f, 999f, 0));
+                pillBtn.setClickable(true);
+                pillBtn.setFocusable(true);
+                if (Build.VERSION.SDK_INT >= 21) {
+                    pillBtn.setElevation(0f);
+                    pillBtn.setStateListAnimator(null);
+                }
+
+                M3IconView btnIcon = new M3IconView(activity, iconType, fgColor);
+                LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dpInt(20f), dpInt(20f));
+                iconLp.rightMargin = dpInt(14f);
+                pillBtn.addView(btnIcon, iconLp);
+
+                LinearLayout labelCol = new LinearLayout(activity);
+                labelCol.setOrientation(LinearLayout.VERTICAL);
+
+                TextView labelTv = new TextView(activity);
+                labelTv.setText(choice);
+                labelTv.setAllCaps(false);
+                labelTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f);
+                labelTv.setTypeface(Typeface.DEFAULT_BOLD);
+                labelTv.setTextColor(fgColor);
+                labelTv.setMaxLines(1);
+                labelTv.setEllipsize(TextUtils.TruncateAt.END);
+                labelCol.addView(labelTv);
+
+                if (subtitle != null) {
+                    TextView subLabelTv = new TextView(activity);
+                    subLabelTv.setText(subtitle);
+                    subLabelTv.setAllCaps(false);
+                    subLabelTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
+                    subLabelTv.setTextColor(subColor);
+                    subLabelTv.setMaxLines(1);
+                    subLabelTv.setEllipsize(TextUtils.TruncateAt.END);
+                    labelCol.addView(subLabelTv);
+                }
+
+                pillBtn.addView(labelCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
+
+                pillBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                        choiceMade[0] = true;
+                        try { dialog.dismiss(); } catch (Throwable ignored) {}
+                        try { callback.onChoice(choice); } catch (Throwable t) { log("onChoice: " + t); }
+                    }
+                });
+
+                LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (isDestructive && i > 0) {
+                    btnLp.topMargin = dpInt(10f);
+                } else if (i > 0) {
+                    btnLp.topMargin = dpInt(8f);
+                }
+                card.addView(pillBtn, btnLp);
+            }
+
+            dialog.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
                 @Override
-                public void onDismiss(android.content.DialogInterface dialog) {
+                public void onDismiss(android.content.DialogInterface d) {
                     if (!choiceMade[0]) {
                         try { callback.onDismissedWithoutChoice(); } catch (Throwable t) {
                             log("onDismissedWithoutChoice: " + t);
                         }
                     }
                 }
-            };
+            });
 
-            Method mSetOnDismiss = builderCls.getMethod("setOnDismissListener", android.content.DialogInterface.OnDismissListener.class);
-            mSetOnDismiss.invoke(builder, dismissListener);
+            dialog.setContentView(card);
+            Window win = dialog.getWindow();
+            if (win != null) {
+                win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                win.setDimAmount(0.42f);
+                int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+                int targetW = Math.min(screenW - dpInt(48f), dpInt(360f));
+                win.setLayout(targetW, WindowManager.LayoutParams.WRAP_CONTENT);
+                win.setGravity(Gravity.CENTER);
+            }
 
-            Method mShow = builderCls.getMethod("show");
-            mShow.invoke(builder);
+            card.setAlpha(0f);
+            card.setScaleX(0.94f);
+            card.setScaleY(0.94f);
+            dialog.show();
+            card.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(160L)
+                    .setInterpolator(new DecelerateInterpolator(1.8f))
+                    .start();
         } catch (Throwable t) {
             log("showCustomActionDialog: " + t);
             if (callback != null) {
@@ -1248,6 +1771,9 @@ public class Main {
                                     float y = ev.getY();
                                     float pad = dp(14f);
                                     if (x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad) {
+                                        if (cell instanceof View) {
+                                            try { ((View) cell).performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); } catch (Throwable ignored) {}
+                                        }
                                         pausedIds.remove(id);
                                         persistPaused();
                                         log("onTouchEvent button hit -> resume id=" + id);
@@ -2062,6 +2588,18 @@ public class Main {
         }
     }
 
+    private static M3Palette getOverlayPalette() {
+        Context ctx = appContext();
+        boolean darkNow = isDarkTheme(ctx);
+        long now = System.currentTimeMillis();
+        if (cachedOverlayPalette == null || cachedOverlayDark != darkNow || (now - cachedOverlayTs) > 3000L) {
+            cachedOverlayDark = darkNow;
+            cachedOverlayTs = now;
+            cachedOverlayPalette = M3Palette.resolve(ctx);
+        }
+        return cachedOverlayPalette;
+    }
+
     private static void drawOverlay(Object cell, Canvas canvas) {
         if (canvas == null) return;
         Object rp = call0(cell, "getRadialProgress");
@@ -2077,17 +2615,21 @@ public class Main {
         float rad = Math.max(0f, Math.min(r.width(), r.height()) / 2f - inset);
         if (rad <= 0f) return;
 
-        // Fully opaque background circle matching theme accent
-        int accent = themeColor(0xFF3E9BE0);
-        int fillColor = 0xFF000000 | (accent & 0x00FFFFFF);
+        // Material Design 3 tonal circle (Dynamic Color primary + onPrimary)
+        M3Palette pal = getOverlayPalette();
+        int fillColor = 0xFF000000 | (pal.primary & 0x00FFFFFF);
+        int iconColor = 0xFF000000 | (pal.onPrimary & 0x00FFFFFF);
+        int strokeColor = (pal.onPrimary & 0x00FFFFFF) | 0x38000000;
 
         overlayFillPaint.setColor(fillColor);
         canvas.drawCircle(cx, cy, rad, overlayFillPaint);
 
-        // Thin stroke matching Telegram's radial progress border
+        // Crisp M3 tonal border ring
+        overlayStrokePaint.setColor(strokeColor);
         canvas.drawCircle(cx, cy, rad - overlayStrokePaint.getStrokeWidth() / 2f, overlayStrokePaint);
 
         // Clean, rounded, optically-centered play triangle
+        overlayIconPaint.setColor(iconColor);
         float side = rad * 0.92f;
         float h = (float) (side * Math.sqrt(3.0) / 2.0);
         // Optical center: centroid of equilateral triangle is at 1/3 height
