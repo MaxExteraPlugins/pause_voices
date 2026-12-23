@@ -16,7 +16,7 @@ __id__          = "pause_voices"
 __name__        = "Pause Voices"
 __description__ = "[EN]: Tapping the (X) on a voice or video message (video note) no longer deletes it permanently; you can now save the message, cancel it, or pause sending. \n\n[RU]: Нажатие на крестик у голосового или видео сообщения (кружка) больше не удаляет его безвозвратно — сообщение можно сохранить, отменить или поставить отправку на паузу."
 __author__      = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.1.1"
+__version__ = "1.1.6"
 __icon__        = "MaxExteraPluginsStickers/29"
 __min_version__ = "12.10.6"
 __app_version__ = ">=12.1.1"
@@ -700,7 +700,7 @@ class SendPausePlugin(BasePlugin):
     def on_plugin_load(self):
         self._author_helper = AuthorChannelHelper(self, icon_sticker=globals().get("__icon__", "MaxExteraPluginsStickers/1"))
         self._author_helper.on_load()
-        threading.Thread(target=self._load_dex, daemon=True, name="SendPause-init").start()
+        self._load_dex()
 
     def on_plugin_unload(self):
         if hasattr(self, "_author_helper"):

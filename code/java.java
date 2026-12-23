@@ -183,7 +183,9 @@ public class Main {
                             if (choice.equals("Отменить")) {
                                 standardCancel(finalMo, id, false);
                             } else if (choice.equals("Сохранить")) {
-                                standardCancel(finalMo, id, true);
+                                if (finalMo != null) saveToDownloads(finalMo, true, null);
+                                if (finalMo != null) setPause(finalMo, id);
+                                else setPause(id);
                             } else if (choice.equals("Пауза")) {
                                 if (finalMo != null) setPause(finalMo, id);
                                 else setPause(id);
@@ -235,7 +237,7 @@ public class Main {
                             if (choice.equals("Отменить")) {
                                 standardCancel(finalMo, id, false);
                             } else if (choice.equals("Сохранить")) {
-                                standardCancel(finalMo, id, true);
+                                if (finalMo != null) saveToDownloads(finalMo, true, null);
                             } else if (choice.equals("Продолжить")) {
                                 if (finalMo != null) resumeAfterDialog(finalMo, id, false);
                                 else resumeAfterDialog(id, false);
@@ -703,7 +705,7 @@ public class Main {
                     fgColor = pal.onSecondaryContainer;
                     subColor = (pal.onSecondaryContainer & 0x00FFFFFF) | 0xB8000000;
                     iconType = ICON_SAVE;
-                    subtitle = "Копировать в Загрузки и отменить";
+                    subtitle = "Копировать в Загрузки";
                 } else if (isDestructive) {
                     bgColor = pal.errorContainer;
                     fgColor = pal.onErrorContainer;
@@ -851,6 +853,8 @@ public class Main {
         }
         hooks.clear();
         pausedIds.clear();
+        delayDeadlines.clear();
+        skipDelayIds.clear();
         synchronized (deferred) { deferred.clear(); }
         synchronized (savedIds) { savedIds.clear(); }
         synchronized (chatActivityMap) { chatActivityMap.clear(); }
@@ -873,6 +877,8 @@ public class Main {
     private static volatile boolean savePref = false;
     private static final Object deferredLock = new Object();
     private static final Map<Long, DelayJob> deferred = new HashMap<Long, DelayJob>();
+    private static final Map<Long, long[]> delayDeadlines = new ConcurrentHashMap<Long, long[]>(); // id -> [deadlineMs, totalMs]
+    private static final Set<Long> skipDelayIds = Collections.newSetFromMap(new ConcurrentHashMap<Long, Boolean>());
     private static final Set<Long> savedIds = new HashSet<Long>();
     private static final Map<String, Long> recentFire = new HashMap<String, Long>();
     private static Handler mainHandler;
@@ -941,7 +947,7 @@ public class Main {
                     sb.append(id);
                 }
             }
-            p.edit().putString("paused_ids", sb.toString()).apply();
+            p.edit().putString("paused_ids", sb.toString()).commit();
         } catch (Throwable t) {}
     }
 
@@ -1329,8 +1335,8 @@ public class Main {
             inDelay = deferred.containsKey(id);
         }
         if (inDelay) {
-            log("cancel during delay id=" + id);
-            showPauseDialogJava(mo, id, true, accountOf(mo));
+            log("cancel during delay -> immediate pause id=" + id);
+            setPause(mo, id);
             return;
         }
         if (alreadyPaused) {
@@ -1338,9 +1344,9 @@ public class Main {
             showPauseDialogPausedJava(mo, id, accountOf(mo));
             return;
         }
-        // Normal sending - cancel current upload so it doesn't leak into network while dialog is up
+        // Normal sending: cancel active upload and pause immediately
         cancelUploadOnly(mo, id);
-        showPauseDialogJava(mo, id, false, accountOf(mo));
+        setPause(mo, id);
     }
 
     private static void cancelUploadOnly(Object mo, long id) {
@@ -1391,6 +1397,7 @@ public class Main {
     private static void standardCancel(final Object mo, final long id, final boolean save) {
         boolean wasPaused = pausedIds.remove(id);
         if (wasPaused) persistPaused();
+        delayDeadlines.remove(id);
         synchronized (deferred) { deferred.remove(id); }
         final Runnable doCancel = new Runnable() {
             @Override
@@ -1468,11 +1475,44 @@ public class Main {
         standardCancel(mo, id, save);
     }
 
+    private static void markPausedInStorage(Object mo) {
+        if (mo == null) return;
+        try {
+            Object owner = gf(mo, "messageOwner");
+            if (owner == null) return;
+            int acc = accountOf(mo);
+            Object storage = callGetInstance("org.telegram.messenger.MessagesStorage", acc);
+            if (storage == null) return;
+            boolean scheduled = boolField(owner, "scheduled") || boolField(mo, "scheduled");
+            int mode = scheduled ? 1 : 0; // ChatActivity.MODE_SCHEDULED = 1
+            Method m = findMethod(storage.getClass(), "markMessageAsSendError", new Class<?>[]{owner.getClass(), int.class});
+            if (m == null) {
+                for (Method cand : storage.getClass().getMethods()) {
+                    if ("markMessageAsSendError".equals(cand.getName())) {
+                        Class<?>[] pt = cand.getParameterTypes();
+                        if (pt.length == 2 && pt[1] == int.class && pt[0].isAssignableFrom(owner.getClass())) {
+                            m = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (m != null) {
+                m.invoke(storage, owner, Integer.valueOf(mode));
+                log("markPausedInStorage: send_state=2 id=" + msgId(mo) + " mode=" + mode);
+            }
+        } catch (Throwable t) {
+            log("markPausedInStorage: " + t);
+        }
+    }
+
     private static void setPause(Object mo, long id) {
+        delayDeadlines.remove(id);
         synchronized (pausedIds) {
             pausedIds.add(id);
         }
         persistPaused();
+        markPausedInStorage(mo);
         postUpdate(mo);
         log("setPause: id=" + id);
     }
@@ -1541,23 +1581,11 @@ public class Main {
         if (wasPaused) {
             persistPaused();
         }
-        // Bug fix: this used to only check the pre-send delay queue for "Отправить"
-        // (ignoreDelay=true) and call resume(mo) directly for "Продолжить"
-        // (ignoreDelay=false). But a message paused while still in the delay queue
-        // (via handleCancel's inDelay branch) only has its DelayJob in `deferred` -
-        // it never reached uploadFile/sendMessage. Calling resume(mo) for it bypassed
-        // the queue and invoked sendMessage/retrySendMessage on a message whose
-        // upload was never started, which is not equivalent and could send incorrectly
-        // or silently fail. Always try the delay queue first regardless of which
-        // button triggered the resume; only fall back to resume() for messages whose
-        // upload had already started (true "late pause").
-        //
-        // If the message was actually paused (wasPaused), resuming it should behave
-        // like a fresh send and go through the delay again (requeueDeferredIfQueued),
-        // giving the user another chance to hit the X. If it wasn't paused - this is
-        // the dialog shown right at cancel time, before any pause happened - fire
-        // immediately as before (fireDeferredIfQueued).
-        boolean firedFromQueue = wasPaused ? requeueDeferredIfQueued(id) : fireDeferredIfQueued(id);
+        if (ignoreDelay) {
+            skipDelayIds.add(id);
+            delayDeadlines.remove(id);
+        }
+        boolean firedFromQueue = (!ignoreDelay && wasPaused) ? requeueDeferredIfQueued(id) : fireDeferredIfQueued(id);
         if (!firedFromQueue) {
             resume(mo);
         }
@@ -1626,12 +1654,11 @@ public class Main {
         if (wasPaused) {
             persistPaused();
         }
-        // Same fix as the mo-present overload above: always try the delay queue,
-        // regardless of ignoreDelay, so a job paused during the delay phase isn't
-        // silently dropped when mo couldn't be located here either. And same
-        // requeue-on-resume-from-pause behavior as above: if it was actually
-        // paused, re-arm the delay instead of firing immediately.
-        if (wasPaused) {
+        if (ignoreDelay) {
+            skipDelayIds.add(id);
+            delayDeadlines.remove(id);
+        }
+        if (!ignoreDelay && wasPaused) {
             requeueDeferredIfQueued(id);
         } else {
             fireDeferredIfQueued(id);
@@ -1746,7 +1773,7 @@ public class Main {
                 } catch (Throwable t2) {}
             }
 
-            // Direct onTouchEvent hook for reliable radial progress button taps
+            // Direct onTouchEvent hook for side menu button and radial progress button taps
             Method onTouch = findDeclared(cls, "onTouchEvent", new Class<?>[]{android.view.MotionEvent.class});
             if (onTouch != null) {
                 XC_MethodHook.Unhook hTouch = XposedBridge.hookMethod(onTouch, new XC_MethodHook() {
@@ -1755,34 +1782,58 @@ public class Main {
                         try {
                             if (pausedIds.isEmpty() || !enabled) return;
                             android.view.MotionEvent ev = (android.view.MotionEvent) param.args[0];
-                            if (ev == null || ev.getAction() != android.view.MotionEvent.ACTION_UP) return;
+                            if (ev == null) return;
+                            int action = ev.getAction();
+                            if (action != android.view.MotionEvent.ACTION_DOWN && action != android.view.MotionEvent.ACTION_UP) return;
                             Object cell = param.thisObject;
                             Object mo = getMessageObject(cell);
                             if (mo == null) return;
                             long id = msgId(mo);
                             if (!pausedIds.contains(id)) return;
 
-                            Object rp = call0(cell, "getRadialProgress");
-                            if (rp != null) {
-                                Object rect = call0(rp, "getProgressRect");
-                                if (rect instanceof RectF) {
-                                    RectF r = (RectF) rect;
-                                    float x = ev.getX();
-                                    float y = ev.getY();
-                                    float pad = dp(14f);
-                                    if (x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad) {
+                            float x = ev.getX();
+                            float y = ev.getY();
+
+                            // 1. Check side menu button (like channel share button)
+                            RectF menuRect = new RectF();
+                            if (getSideMenuRect(cell, menuRect)) {
+                                float mPad = dp(10f);
+                                if (x >= menuRect.left - mPad && x <= menuRect.right + mPad
+                                        && y >= menuRect.top - mPad && y <= menuRect.bottom + mPad) {
+                                    if (action == android.view.MotionEvent.ACTION_UP) {
                                         if (cell instanceof View) {
                                             try { ((View) cell).performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); } catch (Throwable ignored) {}
                                         }
-                                        pausedIds.remove(id);
-                                        persistPaused();
-                                        log("onTouchEvent button hit -> resume id=" + id);
-                                        boolean firedFromQueue = requeueDeferredIfQueued(id);
-                                        if (!firedFromQueue) {
-                                            resume(mo);
+                                        log("onTouchEvent side menu hit -> open dialog id=" + id);
+                                        showPauseDialogPausedJava(mo, id, accountOf(mo));
+                                    }
+                                    param.setResult(Boolean.TRUE);
+                                    return;
+                                }
+                            }
+
+                            // 2. Check radial progress button (resume sending)
+                            if (action == android.view.MotionEvent.ACTION_UP) {
+                                Object rp = call0(cell, "getRadialProgress");
+                                if (rp != null) {
+                                    Object rect = call0(rp, "getProgressRect");
+                                    if (rect instanceof RectF) {
+                                        RectF r = (RectF) rect;
+                                        float pad = dp(14f);
+                                        if (x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad) {
+                                            if (cell instanceof View) {
+                                                try { ((View) cell).performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); } catch (Throwable ignored) {}
+                                            }
+                                            pausedIds.remove(id);
+                                            persistPaused();
+                                            log("onTouchEvent button hit -> resume id=" + id);
+                                            boolean firedFromQueue = requeueDeferredIfQueued(id);
+                                            if (!firedFromQueue) {
+                                                resume(mo);
+                                            }
+                                            param.setResult(Boolean.TRUE);
+                                            invalidateCell(cell);
                                         }
-                                        param.setResult(Boolean.TRUE);
-                                        invalidateCell(cell);
                                     }
                                 }
                             }
@@ -1807,13 +1858,19 @@ public class Main {
                 @Override
                 public void afterHookedMethod(MethodHookParam param) {
                     try {
-                        if (pausedIds.isEmpty()) return;
+                        if (pausedIds.isEmpty() && delayDeadlines.isEmpty()) return;
                         Object cell = param.thisObject;
                         Object mo = getMessageObject(cell);
                         if (mo == null) return;
                         long id = msgId(mo);
-                        if (!pausedIds.contains(id)) return;
-                        drawOverlay(cell, (Canvas) param.args[0]);
+                        if (pausedIds.contains(id)) {
+                            drawOverlay(cell, (Canvas) param.args[0]);
+                        } else if (!delayDeadlines.isEmpty()) {
+                            long[] dl = delayDeadlines.get(id);
+                            if (dl != null) {
+                                drawCountdownOverlay(cell, (Canvas) param.args[0], id, mo, dl[0], dl[1]);
+                            }
+                        }
                     } catch (Throwable t) {}
                 }
             });
@@ -1960,7 +2017,8 @@ public class Main {
                         @Override
                         public void beforeHookedMethod(MethodHookParam param) {
                             try {
-                                if (!enabled || delayPref <= 0) return;
+                                if (!enabled) return;
+                                if (delayPref <= 0 && pausedIds.isEmpty()) return;
                                 String location = (String) param.args[0];
                                 if (location == null) return;
                                 long id = 0;
@@ -1985,6 +2043,16 @@ public class Main {
                                     }
                                 }
                                 if (id == 0) return;
+                                if (pausedIds.contains(id)) {
+                                    param.setResult(null);
+                                    log("uploadBlock: paused id=" + id + " loc=" + location);
+                                    return;
+                                }
+                                if (delayPref <= 0) return;
+                                if (skipDelayIds.remove(id)) {
+                                    log("delay: passthrough (send now) id=" + id + " loc=" + location);
+                                    return;
+                                }
                                 synchronized (recentFire) {
                                     Long last = recentFire.get(location);
                                     if (last != null && System.currentTimeMillis() - last.longValue() < 20000L) {
@@ -2013,13 +2081,16 @@ public class Main {
 
     private static void scheduleFire(final long id) {
         try {
+            long totalMs = Math.max(1000L, delayPref * 1000L);
+            long deadline = System.currentTimeMillis() + totalMs;
+            delayDeadlines.put(id, new long[]{deadline, totalMs});
             if (mainHandler == null) mainHandler = new Handler(Looper.getMainLooper());
             mainHandler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
                     fireDeferred(id);
                 }
-            }, delayPref * 1000L);
+            }, totalMs);
         } catch (Throwable t) {
             log("delay: schedule err " + t);
         }
@@ -2064,10 +2135,12 @@ public class Main {
         // fireDeferredIfQueued/requeueDeferredIfQueued.
         synchronized (pausedIds) {
             if (pausedIds.contains(id)) {
+                delayDeadlines.remove(id);
                 log("delay: fire skipped (paused) id=" + id);
                 return;
             }
         }
+        delayDeadlines.remove(id);
         final DelayJob job;
         synchronized (deferred) {
             job = deferred.remove(id);
@@ -2132,6 +2205,8 @@ public class Main {
         synchronized (savedIds) {
             if (savedIds.contains(id)) {
                 log("save: skip (already saved) id=" + id);
+                Context ctx = appContext();
+                if (ctx != null && forceSave) showToast(ctx, "Уже сохранено в Загрузки");
                 if (onComplete != null) onComplete.run();
                 return;
             }
@@ -2567,6 +2642,152 @@ public class Main {
         return v * 2f;
     }
 
+    private static boolean themeOverlayKeysChecked = false;
+    private static int keyOutLoader = Integer.MIN_VALUE;
+    private static int keyOutMediaIcon = Integer.MIN_VALUE;
+    private static int keyMediaLoaderPhoto = Integer.MIN_VALUE;
+    private static int keyMediaLoaderPhotoIcon = Integer.MIN_VALUE;
+    private static int keyServiceText = Integer.MIN_VALUE;
+    private static String keyActionBgPaint;
+    private static Method cachedCellGetThemedColor;
+    private static Method cachedCellGetThemedPaint;
+    private static Method cachedCellGetBgLeft;
+    private static Field cachedCellLayoutHeight;
+    private static boolean cellThemeMethodsChecked = false;
+    private static Paint sideBtnBgFallbackPaint;
+    private static Paint sideBtnIconPaint;
+    private static Paint sideBtnTextPaint;
+    private static Paint countdownArcPaint;
+    private static Paint countdownTextPaint;
+    private static RectF pauseBarRect;
+    private static RectF countdownArcRect;
+    private static final String SIDE_BTN_LABEL = "Опции";
+
+    private static void ensureThemeOverlayKeys() {
+        if (themeOverlayKeysChecked) return;
+        themeOverlayKeysChecked = true;
+        try {
+            Class<?> theme = Class.forName("org.telegram.ui.ActionBar.Theme");
+            keyOutLoader = getStaticInt(theme, "key_chat_outLoader", Integer.MIN_VALUE);
+            keyOutMediaIcon = getStaticInt(theme, "key_chat_outMediaIcon", Integer.MIN_VALUE);
+            keyMediaLoaderPhoto = getStaticInt(theme, "key_chat_mediaLoaderPhoto", Integer.MIN_VALUE);
+            keyMediaLoaderPhotoIcon = getStaticInt(theme, "key_chat_mediaLoaderPhotoIcon", Integer.MIN_VALUE);
+            keyServiceText = getStaticInt(theme, "key_chat_serviceText", Integer.MIN_VALUE);
+            try {
+                Field f = findField(theme, "key_paint_chatActionBackground");
+                if (f != null) {
+                    Object v = f.get(null);
+                    if (v instanceof String) keyActionBgPaint = (String) v;
+                }
+            } catch (Throwable ignored) {}
+            if (cachedThemeGetColorInt == null) {
+                try {
+                    cachedThemeGetColorInt = theme.getMethod("getColor", int.class);
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static int getStaticInt(Class<?> cls, String name, int fallback) {
+        try {
+            Field f = findField(cls, name);
+            if (f != null) return f.getInt(null);
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    private static void ensureCellThemeMethods(Object cell) {
+        if (cellThemeMethodsChecked || cell == null) return;
+        cellThemeMethodsChecked = true;
+        Class<?> cls = cell.getClass();
+        cachedCellGetThemedColor = findMethod(cls, "getThemedColor", new Class<?>[]{int.class});
+        cachedCellGetThemedPaint = findMethod(cls, "getThemedPaint", new Class<?>[]{String.class});
+        cachedCellGetBgLeft = findMethod(cls, "getBackgroundDrawableLeft", new Class<?>[0]);
+        cachedCellLayoutHeight = findField(cls, "layoutHeight");
+    }
+
+    private static int getCellThemedColor(Object cell, int key, int fallback) {
+        if (key == Integer.MIN_VALUE) return fallback;
+        try {
+            if (cachedCellGetThemedColor != null && cell != null) {
+                Object r = cachedCellGetThemedColor.invoke(cell, Integer.valueOf(key));
+                if (r instanceof Integer) return ((Integer) r).intValue();
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (cachedThemeGetColorInt != null) {
+                Object r = cachedThemeGetColorInt.invoke(null, Integer.valueOf(key));
+                if (r instanceof Integer) return ((Integer) r).intValue();
+            }
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    private static Paint getSideButtonBgPaint(Object cell) {
+        try {
+            if (cachedCellGetThemedPaint != null && keyActionBgPaint != null && cell != null) {
+                Object r = cachedCellGetThemedPaint.invoke(cell, keyActionBgPaint);
+                if (r instanceof Paint) return (Paint) r;
+            }
+        } catch (Throwable ignored) {}
+        return sideBtnBgFallbackPaint;
+    }
+
+    private static boolean getSideMenuRect(Object cell, RectF out) {
+        if (cell == null || out == null) return false;
+        ensureOverlayPaints();
+        ensureCellThemeMethods(cell);
+
+        float pillH = dp(28f);
+        float textW = sideBtnTextPaint != null ? sideBtnTextPaint.measureText(SIDE_BTN_LABEL) : dp(34f);
+        float pillW = Math.max(dp(54f), textW + dp(20f));
+
+        float right = -1f;
+        try {
+            if (cachedCellGetBgLeft != null) {
+                Object r = cachedCellGetBgLeft.invoke(cell);
+                if (r instanceof Number) {
+                    right = ((Number) r).floatValue() - dp(8f);
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (right < dp(36f)) {
+            Object rp = call0(cell, "getRadialProgress");
+            if (rp != null) {
+                Object rect = call0(rp, "getProgressRect");
+                if (rect instanceof RectF) {
+                    right = ((RectF) rect).left - dp(24f);
+                }
+            }
+        }
+        if (right < dp(34f)) return false;
+
+        float left = right - pillW;
+        if (left < dp(4f)) {
+            // Narrow screen fallback: compact 32dp circle with sliders icon
+            pillW = dp(32f);
+            pillH = dp(32f);
+            left = Math.max(dp(2f), right - pillW);
+        }
+
+        float height = 0f;
+        try {
+            if (cachedCellLayoutHeight != null) {
+                height = cachedCellLayoutHeight.getInt(cell);
+            }
+        } catch (Throwable ignored) {}
+        if (height <= 0f && cell instanceof View) {
+            height = ((View) cell).getMeasuredHeight();
+        }
+        if (height <= 0f) return false;
+
+        float top = height - dp(39f);
+        float minTop = (height - pillH) * 0.5f;
+        if (top < minTop) top = minTop;
+        out.set(left, top, left + pillW, top + pillH);
+        return true;
+    }
+
     private static void ensureOverlayPaints() {
         float d1 = dp(1f);
         if (overlayFillPaint == null || overlayDensity != d1) {
@@ -2582,22 +2803,95 @@ public class Main {
             overlayIconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
             overlayIconPaint.setStyle(Paint.Style.FILL);
             overlayIconPaint.setColor(0xFFFFFFFF);
-            overlayIconPaint.setPathEffect(new android.graphics.CornerPathEffect(dp(2.2f)));
 
+            sideBtnBgFallbackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            sideBtnBgFallbackPaint.setStyle(Paint.Style.FILL);
+            sideBtnBgFallbackPaint.setColor(0x66000000);
+
+            sideBtnIconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            sideBtnIconPaint.setStyle(Paint.Style.FILL);
+            sideBtnIconPaint.setColor(0xFFFFFFFF);
+
+            sideBtnTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            sideBtnTextPaint.setColor(0xFFFFFFFF);
+            sideBtnTextPaint.setTextSize(dp(12f));
+            sideBtnTextPaint.setTextAlign(Paint.Align.CENTER);
+            sideBtnTextPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+
+            countdownArcPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            countdownArcPaint.setStyle(Paint.Style.STROKE);
+            countdownArcPaint.setStrokeWidth(dp(2.2f));
+            countdownArcPaint.setStrokeCap(Paint.Cap.ROUND);
+
+            countdownTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            countdownTextPaint.setTextAlign(Paint.Align.CENTER);
+            countdownTextPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+
+            pauseBarRect = new RectF();
+            countdownArcRect = new RectF();
             overlayPath = new Path();
         }
     }
 
-    private static M3Palette getOverlayPalette() {
-        Context ctx = appContext();
-        boolean darkNow = isDarkTheme(ctx);
-        long now = System.currentTimeMillis();
-        if (cachedOverlayPalette == null || cachedOverlayDark != darkNow || (now - cachedOverlayTs) > 3000L) {
-            cachedOverlayDark = darkNow;
-            cachedOverlayTs = now;
-            cachedOverlayPalette = M3Palette.resolve(ctx);
+    private static void drawCountdownOverlay(Object cell, Canvas canvas, long id, Object mo, long deadlineMs, long totalMs) {
+        if (canvas == null) return;
+        long rem = deadlineMs - System.currentTimeMillis();
+        if (rem <= 0L) {
+            delayDeadlines.remove(id);
+            return;
         }
-        return cachedOverlayPalette;
+        Object rp = call0(cell, "getRadialProgress");
+        if (rp == null) return;
+        Object rect = call0(rp, "getProgressRect");
+        if (!(rect instanceof RectF)) return;
+        RectF r = (RectF) rect;
+        if (r.width() <= 0f || r.height() <= 0f) return;
+
+        ensureOverlayPaints();
+        ensureThemeOverlayKeys();
+        ensureCellThemeMethods(cell);
+
+        boolean isRound = mo != null && boolOf(mo, "isRoundVideo");
+        float cx = r.centerX();
+        float cy = r.centerY();
+        float inset = dp(0.5f);
+        float rad = Math.max(0f, Math.min(r.width(), r.height()) / 2f - inset);
+        if (rad <= 0f) return;
+
+        int fillColor = isRound
+                ? getCellThemedColor(cell, keyMediaLoaderPhoto, 0x66000000)
+                : getCellThemedColor(cell, keyOutLoader, 0xFFFFFFFF);
+        int fgColor = isRound
+                ? getCellThemedColor(cell, keyMediaLoaderPhotoIcon, 0xFFFFFFFF)
+                : getCellThemedColor(cell, keyOutMediaIcon, themeColor(0xFF4F8FF7));
+
+        overlayFillPaint.setColor(fillColor);
+        canvas.drawCircle(cx, cy, rad, overlayFillPaint);
+
+        // Smooth shrinking countdown ring
+        float arcInset = dp(2.8f);
+        float arcR = Math.max(0f, rad - arcInset);
+        if (arcR > 0f) {
+            float frac = totalMs > 0L ? Math.min(1f, Math.max(0f, (float) rem / (float) totalMs)) : 1f;
+            countdownArcRect.set(cx - arcR, cy - arcR, cx + arcR, cy + arcR);
+            countdownArcPaint.setColor((fgColor & 0x00FFFFFF) | 0x33000000);
+            canvas.drawCircle(cx, cy, arcR, countdownArcPaint);
+            countdownArcPaint.setColor(fgColor);
+            canvas.drawArc(countdownArcRect, -90f, -360f * frac, false, countdownArcPaint);
+        }
+
+        // Centered countdown seconds label
+        int sec = (int) Math.ceil(rem / 1000.0);
+        if (sec < 1) sec = 1;
+        countdownTextPaint.setColor(fgColor);
+        countdownTextPaint.setTextSize(rad * 0.92f);
+        Paint.FontMetrics fm = countdownTextPaint.getFontMetrics();
+        float textY = cy - (fm.ascent + fm.descent) * 0.5f;
+        canvas.drawText(String.valueOf(sec), cx, textY, countdownTextPaint);
+
+        if (cell instanceof View) {
+            ((View) cell).postInvalidateDelayed(50L);
+        }
     }
 
     private static void drawOverlay(Object cell, Canvas canvas) {
@@ -2609,41 +2903,69 @@ public class Main {
         RectF r = (RectF) rect;
         if (r.width() <= 0f || r.height() <= 0f) return;
         ensureOverlayPaints();
+        ensureThemeOverlayKeys();
+        ensureCellThemeMethods(cell);
+
+        Object mo = getMessageObject(cell);
+        boolean isRound = mo != null && boolOf(mo, "isRoundVideo");
+
         float cx = r.centerX();
         float cy = r.centerY();
-        float inset = dp(1.5f);
+        float inset = dp(0.5f);
         float rad = Math.max(0f, Math.min(r.width(), r.height()) / 2f - inset);
         if (rad <= 0f) return;
 
-        // Material Design 3 tonal circle (Dynamic Color primary + onPrimary)
-        M3Palette pal = getOverlayPalette();
-        int fillColor = 0xFF000000 | (pal.primary & 0x00FFFFFF);
-        int iconColor = 0xFF000000 | (pal.onPrimary & 0x00FFFFFF);
-        int strokeColor = (pal.onPrimary & 0x00FFFFFF) | 0x38000000;
+        // Native Telegram voice / round-video button colors (no extra border ring)
+        int fillColor = isRound
+                ? getCellThemedColor(cell, keyMediaLoaderPhoto, 0x66000000)
+                : getCellThemedColor(cell, keyOutLoader, 0xFFFFFFFF);
+        int iconColor = isRound
+                ? getCellThemedColor(cell, keyMediaLoaderPhotoIcon, 0xFFFFFFFF)
+                : getCellThemedColor(cell, keyOutMediaIcon, themeColor(0xFF4F8FF7));
 
         overlayFillPaint.setColor(fillColor);
         canvas.drawCircle(cx, cy, rad, overlayFillPaint);
 
-        // Crisp M3 tonal border ring
-        overlayStrokePaint.setColor(strokeColor);
-        canvas.drawCircle(cx, cy, rad - overlayStrokePaint.getStrokeWidth() / 2f, overlayStrokePaint);
-
-        // Clean, rounded, optically-centered play triangle
+        // Clean, laconic rounded pause bars (||)
         overlayIconPaint.setColor(iconColor);
-        float side = rad * 0.92f;
-        float h = (float) (side * Math.sqrt(3.0) / 2.0);
-        // Optical center: centroid of equilateral triangle is at 1/3 height
-        float left = cx - h / 3.0f + dp(0.75f);
-        float right = left + h;
-        float top = cy - side / 2.0f;
-        float bottom = cy + side / 2.0f;
+        float barW = rad * 0.21f;
+        float barH = rad * 0.72f;
+        float gap = rad * 0.21f;
+        float cornerR = barW * 0.45f;
+        pauseBarRect.set(cx - gap * 0.5f - barW, cy - barH * 0.5f, cx - gap * 0.5f, cy + barH * 0.5f);
+        canvas.drawRoundRect(pauseBarRect, cornerR, cornerR, overlayIconPaint);
+        pauseBarRect.set(cx + gap * 0.5f, cy - barH * 0.5f, cx + gap * 0.5f + barW, cy + barH * 0.5f);
+        canvas.drawRoundRect(pauseBarRect, cornerR, cornerR, overlayIconPaint);
 
-        overlayPath.rewind();
-        overlayPath.moveTo(left, top);
-        overlayPath.lineTo(right, cy);
-        overlayPath.lineTo(left, bottom);
-        overlayPath.close();
-        canvas.drawPath(overlayPath, overlayIconPaint);
+        // Side options pill next to the bubble (analogous to channel share button)
+        if (getSideMenuRect(cell, pauseBarRect)) {
+            float mrad = pauseBarRect.height() * 0.5f;
+            Paint bgPaint = getSideButtonBgPaint(cell);
+            canvas.drawRoundRect(pauseBarRect, mrad, mrad, bgPaint);
+
+            int fgColor = getCellThemedColor(cell, keyServiceText, 0xFFFFFFFF);
+            if (pauseBarRect.width() > dp(40f) && sideBtnTextPaint != null) {
+                sideBtnTextPaint.setColor(fgColor);
+                Paint.FontMetrics fm = sideBtnTextPaint.getFontMetrics();
+                float textY = pauseBarRect.centerY() - (fm.ascent + fm.descent) * 0.5f;
+                canvas.drawText(SIDE_BTN_LABEL, pauseBarRect.centerX(), textY, sideBtnTextPaint);
+            } else {
+                // Narrow screen fallback: clean 2-line sliders/tune icon
+                float mcx = pauseBarRect.centerX();
+                float mcy = pauseBarRect.centerY();
+                sideBtnIconPaint.setColor(fgColor);
+                sideBtnIconPaint.setStyle(Paint.Style.STROKE);
+                sideBtnIconPaint.setStrokeWidth(dp(1.6f));
+                sideBtnIconPaint.setStrokeCap(Paint.Cap.ROUND);
+                float lineHalf = dp(6.5f);
+                float dy = dp(3.5f);
+                canvas.drawLine(mcx - lineHalf, mcy - dy, mcx + lineHalf, mcy - dy, sideBtnIconPaint);
+                canvas.drawLine(mcx - lineHalf, mcy + dy, mcx + lineHalf, mcy + dy, sideBtnIconPaint);
+                sideBtnIconPaint.setStyle(Paint.Style.FILL);
+                canvas.drawCircle(mcx + dp(2.5f), mcy - dy, dp(2.2f), sideBtnIconPaint);
+                canvas.drawCircle(mcx - dp(2.5f), mcy + dy, dp(2.2f), sideBtnIconPaint);
+            }
+        }
     }
 
     private static void invalidateCell(Object cell) {
